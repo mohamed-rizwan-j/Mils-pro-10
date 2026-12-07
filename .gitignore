@@ -1,0 +1,67 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+indexes/
+faiss_index/
+*.faiss
+*.pkl
+agent_history.db
+data/*.db
+data/**/*.db
+*.db-wal
+*.db-shm
+*.tmp
+data/serpapi_search_cache.json
+# Local credential files and private key material
+credentials.json
+**/credentials.json
+secrets.json
+**/secrets.json
+*.pem
+*.key
+
+# Additional tool and test caches
+env/
+ENV/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.tox/
+.nox/
+.cache/
+**/.cache/
+htmlcov/
+.coverage
+.coverage.*
+*.log
+
+# Privacy review - exclude until publication is authorized
+data/raw/
+data/docs/
+eval/feedback.jsonl
+business_brief (4).md
+g07_sql_chat.json
+
+# Local editor and obsolete documentation
+.vscode/
+setup_free_llm (5).md
+eval/midstone8_eval_runner_scaffold.py
+eval/midstone8_report.md
+
+# Privacy review - exclude until publication is authorized
+data/raw/
+data/docs/
+eval/feedback.jsonl
+business_brief (4).md
+g07_sql_chat.json
+
+# Local editor and obsolete documentation
+.vscode/
+setup_free_llm (5).md
+eval/midstone8_eval_runner_scaffold.py
+eval/midstone8_report.md
