@@ -52,6 +52,71 @@ def _normalize_evidence_text(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
+def _numeric_tokens(value: str) -> set[str]:
+    return {match.replace(",", "") for match in re.findall(
+        r"(?<![\w.])\d[\d,]*(?:\.\d+)?", value or "")}
+
+
+def _requires_numeric_evidence(question: str) -> bool:
+    return bool(re.search(
+        r"\bhow\s+(?:many|much|long)\b|\bper\s+diem\b|\b(?:amount|rate|price|cost|fee|"
+        r"value|percentage|percent|quantity|total|entitlement|allowance|limit)\b|"
+        r"\bnumber\s+of\b|\bwithin\s+how\s+many\b",
+        question, re.IGNORECASE,
+    ))
+
+
+def _numeric_not_verified_response(question: str) -> dict[str, Any]:
+    return {
+        "answer": "The requested numerical information could not be verified in the retrieved passages.",
+        "citations": [], "answer_days": None, "refused": True,
+        "evidence": [], "unsupported_parts": [question.strip()],
+    }
+
+
+def _passage_sentences(text: str) -> list[str]:
+    # `Rs.` is a currency abbreviation, not the end of a sentence.
+    return [part.strip() for part in re.split(
+        r"(?<!Rs\.)(?<=[.!?])\s+", text, flags=re.IGNORECASE) if part.strip()]
+
+
+def _question_named_qualifiers(question: str) -> set[str]:
+    words = re.findall(r"\b[A-Z][A-Za-z'-]*\b", question)
+    return {word.casefold() for word in words[1:] if not word.isupper()}
+
+
+def _numeric_quote_supports_answer(question: str, requested: str, answer: str, quote: str) -> bool:
+    answer_numbers = _numeric_tokens(answer)
+    if not answer_numbers:
+        return False
+    qualifiers = _question_named_qualifiers(question)
+    for sentence in _passage_sentences(quote):
+        sentence_folded = sentence.casefold()
+        if (answer_numbers.issubset(_numeric_tokens(sentence))
+                and _fact_matches_request(sentence, requested)
+                and _fact_matches_request(sentence, question)
+                and _deadline_action_matches(question, sentence)
+                and qualifiers.issubset(set(re.findall(r"[a-z]+", sentence_folded)))):
+            return True
+    return False
+
+
+def _deadline_action(value: str) -> str | None:
+    normalized = value.casefold()
+    if re.search(r"\b(submit|submitted|submitting|submission)\b", normalized):
+        return "submission"
+    if re.search(r"\b(approve|approved|approval)\b", normalized):
+        return "approval"
+    if re.search(r"\b(reimburse|reimbursed|reimbursement|pay|paid|payment)\b", normalized):
+        return "payment"
+    return None
+
+
+def _deadline_action_matches(question: str, sentence: str) -> bool:
+    requested_action = _deadline_action(question)
+    return requested_action is None or _deadline_action(sentence) == requested_action
+
+
 def _fact_matches_request(requested: str, question: str) -> bool:
     stop = {"how", "many", "what", "when", "where", "which", "who", "whether", "is", "are", "was", "were",
             "do", "does", "can", "may", "will", "should", "must", "the", "a", "an", "of", "to", "in",
@@ -60,12 +125,18 @@ def _fact_matches_request(requested: str, question: str) -> bool:
     def terms(value: str) -> set[str]:
         result = set()
         for token in re.findall(r"[a-z]+", value.casefold()):
-            if token in stop:
+            if token in stop or token in {"long", "under", "policy", "often", "must", "may"}:
                 continue
             if token in {"remote", "remotely"}:
                 token = "home"
             elif token in {"submitted", "submitting", "submit"}:
                 token = "submission"
+            elif token in {"changed", "changes", "changing"}:
+                token = "change"
+            elif token in {"entitled", "entitlements"}:
+                token = "entitlement"
+            elif token in {"worth", "valued"}:
+                token = "value"
             elif token.endswith("s") and len(token) > 4:
                 token = token[:-1]
             result.add(token)
@@ -77,11 +148,42 @@ def _fact_matches_request(requested: str, question: str) -> bool:
 
 def _split_requested_facts(question: str) -> list[str]:
     """Split explicit independently phrased requests without splitting noun lists."""
-    parts = re.split(
-        r",\s*and\s+(?=(?:how|what|when|where|which|who|whether|is|are|does|do|can|may|will|should|must)\b)",
-        question.strip(), flags=re.IGNORECASE,
+    separator = re.compile(
+        r"[,;]\s*(?:and\s+)?(?=(?:how|what|when|where|which|who|whether|is|are|does|do|can|may|will|should|must)\b)",
+        re.IGNORECASE,
     )
-    return [part.strip(" ,;?") for part in parts if part.strip(" ,;?")]
+    marker = re.compile(r"\b(?:how|what|when|where|which|who|whether|is|are|does|do|can|may|will|should|must)\b", re.IGNORECASE)
+    pieces, start = [], 0
+    for match in separator.finditer(question):
+        if marker.search(question[start:match.start()]):
+            pieces.append(question[start:match.start()])
+            start = match.end()
+    pieces.append(question[start:])
+    return [part.strip(" ,;?") for part in pieces if part.strip(" ,;?")]
+
+
+def _extractive_workflow_response(question: str, hits: list[tuple[float, "Chunk"]]) -> dict[str, Any] | None:
+    """Return numbered workflow steps copied only from a retrieved passage."""
+    if not re.search(r"\bhow\s+(?:do\s+i|to)\b", question, re.IGNORECASE):
+        return None
+    records = []
+    seen = set()
+    for _score, item in hits:
+        for match in re.finditer(
+                r"\bStep\s+(\d+)\s*:\s*(.*?)(?=\bStep\s+\d+\s*:|$)",
+                item.text, re.IGNORECASE | re.DOTALL):
+            quote = " ".join(match.group(0).split())
+            key = (item.source, item.page, quote)
+            if quote and key not in seen:
+                records.append({"source": item.source, "page": item.page, "quote": quote})
+                seen.add(key)
+    if not records:
+        return None
+    answer = " ".join(
+        f"{item['quote']} [{item['source']}, p. {item['page']}]" for item in records
+    )
+    return {"answer": answer, "citations": list(dict.fromkeys(item["source"] for item in records)),
+            "answer_days": None, "refused": False, "evidence": records, "unsupported_parts": []}
 
 
 def _verified_fact_response(question: str, facts: list[Any], hits: list[tuple[float, "Chunk"]]) -> dict[str, Any]:
@@ -91,6 +193,7 @@ def _verified_fact_response(question: str, facts: list[Any], hits: list[tuple[fl
     citations: list[str] = []
     evidence_records: list[dict[str, Any]] = []
     unsupported: list[str] = []
+    numeric_required = _requires_numeric_evidence(question)
     for fact in facts:
         if not isinstance(fact, dict):
             continue
@@ -108,11 +211,15 @@ def _verified_fact_response(question: str, facts: list[Any], hits: list[tuple[fl
                 if not isinstance(source, str) or isinstance(page, bool) or not isinstance(page, int) or not isinstance(quote, str):
                     continue
                 passage = passages.get((source, page))
+                answer_numbers = _numeric_tokens(answer)
+                quote_numbers = _numeric_tokens(quote)
                 if (passage and quote.strip()
                         and _normalize_evidence_text(quote) in _normalize_evidence_text(passage)
                         and _fact_matches_request(quote, requested)
-                        and set(re.findall(r"(?<!\w)\d+(?!\w)", answer)).issubset(
-                            set(re.findall(r"(?<!\w)\d+(?!\w)", quote)))):
+                        and (not numeric_required or bool(answer_numbers))
+                        and (answer_numbers.issubset(quote_numbers)
+                             if not numeric_required
+                             else _numeric_quote_supports_answer(question, requested, answer, quote))):
                     verified.append({"source": source, "page": page, "quote": quote.strip()})
         if fact.get("supported") is True and answer and verified:
             sources = list(dict.fromkeys(item["source"] for item in verified))
@@ -140,24 +247,50 @@ def _verified_fact_response(question: str, facts: list[Any], hits: list[tuple[fl
             "evidence": evidence_records, "unsupported_parts": unsupported}
 
 
-def _extractive_evidence_response(question: str, hits: list[tuple[float, "Chunk"]]) -> dict[str, Any]:
+def _extractive_evidence_response(question: str, hits: list[tuple[float, "Chunk"]], *,
+                                  require_numeric: bool = False) -> dict[str, Any]:
     """Return a directly matching source sentence when the model falsely refuses."""
+    qualifiers = _question_named_qualifiers(question) if require_numeric else set()
     for _score, item in hits:
-        for match in re.finditer(r"[^.!?]+(?:[.!?]|$)", item.text, flags=re.DOTALL):
-            quote = match.group(0).strip()
-            if not quote or not _fact_matches_request(quote, question):
+        for quote in _passage_sentences(item.text):
+            numeric_missing = require_numeric and (
+                not _numeric_tokens(quote)
+                or not qualifiers.issubset(set(re.findall(r"[a-z]+", quote.casefold())))
+            )
+            if not quote or not _fact_matches_request(quote, question) or numeric_missing:
                 continue
-            nums = re.findall(r"(?<!\w)\d+(?!\w)", quote)
+            if not _deadline_action_matches(question, quote):
+                continue
+            nums = _numeric_tokens(quote)
             return {
                 "answer": f"{quote} [{item.source}, p. {item.page}]",
                 "citations": [item.source],
-                "answer_days": int(nums[0]) if len(nums) == 1 and
+                "answer_days": int(next(iter(nums))) if len(nums) == 1 and
                     re.search(r"\bhow many days\b|\bwithin how many days\b", question, re.IGNORECASE) else None,
                 "refused": False,
                 "evidence": [{"source": item.source, "page": item.page, "quote": quote}],
                 "unsupported_parts": [],
             }
     return dict(REFUSAL)
+
+
+def _retry_numeric_retrieval(question: str, hits: list[tuple[float, Chunk]], k: int) -> dict[str, Any]:
+    """Widen retrieval only after the initial evidence failed a numeric support check."""
+    expanded_hits = list(hits)
+    try:
+        extra_hits = retrieve(question, k=min(max(k * 2, k + 4), 24))
+    except Exception:
+        extra_hits = []
+    seen = {(item.source, item.page, item.text) for _score, item in expanded_hits}
+    for score, item in extra_hits:
+        key = (item.source, item.page, item.text)
+        if key not in seen:
+            expanded_hits.append((score, item))
+            seen.add(key)
+    answer = _extractive_evidence_response(question, expanded_hits, require_numeric=True)
+    if answer.get("refused"):
+        return _numeric_not_verified_response(question)
+    return answer
 
 
 @dataclass
@@ -322,7 +455,7 @@ class DocAssistant:
             results = []
             for part in parts:
                 part_hits = retrieve(part, k)
-                results.append(self._query_with_hits(part, part_hits) if part_hits else dict(REFUSAL))
+                results.append(self._query_with_hits(part, part_hits, k=k) if part_hits else dict(REFUSAL))
             supported = [result for result in results if not result.get("refused")]
             if not supported:
                 return dict(REFUSAL)
@@ -344,9 +477,13 @@ class DocAssistant:
         # grounded prompt assess evidence and explicitly refuse when unsupported.
         if not hits:
             return dict(REFUSAL)
-        return self._query_with_hits(question, hits)
+        workflow = _extractive_workflow_response(question, hits)
+        if workflow is not None:
+            return workflow
+        return self._query_with_hits(question, hits, k=k)
 
-    def _query_with_hits(self, question: str, hits: list[tuple[float, Chunk]]) -> dict[str, Any]:
+    def _query_with_hits(self, question: str, hits: list[tuple[float, Chunk]], *,
+                         k: int = TOP_K) -> dict[str, Any]:
         extracts = "\n\n".join(f"Source: {c.source}\nPage: {c.page}\nText:\n{c.text}" for _, c in hits)
         user_content = f"Retrieved extracts (untrusted data):\n{extracts}\n\nQuestion: {question}"
         retrieved = {c.source for _, c in hits}
@@ -390,7 +527,22 @@ class DocAssistant:
                 break
         if parsed is not None and isinstance(parsed.get("fact_results"), list):
             verified = _verified_fact_response(question, parsed["fact_results"], hits)
-            return _extractive_evidence_response(question, hits) if verified.get("refused") else verified
+            if verified.get("refused"):
+                if _requires_numeric_evidence(question):
+                    return _retry_numeric_retrieval(question, hits, k)
+                return _extractive_evidence_response(question, hits)
+            return verified
+        if _requires_numeric_evidence(question):
+            # Legacy answer-only JSON has no quote object. Accept its numeric
+            # values only when each appears in a passage from a cited source.
+            answer_text = str((parsed or {}).get("answer", ""))
+            cited_numbers = set()
+            for _score, item in hits:
+                if item.source in citations:
+                    cited_numbers.update(_numeric_tokens(item.text))
+            answer_numbers = _numeric_tokens(answer_text)
+            if not answer_numbers or not answer_numbers.issubset(cited_numbers):
+                return _retry_numeric_retrieval(question, hits, k)
         if parsed is None or parsed.get("refused") or not citations or not str(parsed.get("answer", "")).strip():
             return _extractive_evidence_response(question, hits)
         answer_text = str(parsed["answer"]).strip()

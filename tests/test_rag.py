@@ -151,3 +151,164 @@ def test_explicitly_independent_question_clauses_are_checked_separately(monkeypa
     assert result["citations"] == ["Leave.md", "Remote.md"]
     assert "8 paid sick leave days" in result["answer"]
     assert "3 days a week" in result["answer"]
+
+
+def test_numeric_question_expands_retrieval_when_initial_evidence_has_no_amount(monkeypatch):
+    generic = _hit("Travel_Policy.pdf", "Per diem\nA daily allowance covers meals and incidental costs while travelling.")
+    amount_quote = "In India the per diem is Rs.\n2,250 per day."
+    amount = _hit("Travel_Policy.pdf", amount_quote)
+    calls = []
+
+    def retrieve(question, k):
+        calls.append(k)
+        return [generic] if k <= 6 else [generic, amount]
+
+    monkeypatch.setattr(rag, "retrieve", retrieve)
+    client = FakeClient([{"fact_results": [{
+        "requested_fact": "daily per diem for travel",
+        "supported": True,
+        "answer": "A daily allowance covers meals and incidental costs while travelling.",
+        "evidence": [{"source": "Travel_Policy.pdf", "page": 1,
+                      "quote": "Per diem\nA daily allowance covers meals and incidental costs while travelling."}],
+    }]}])
+
+    result = rag.DocAssistant(client).query("What is the daily per diem for travel within India?")
+
+    assert calls == [6, 12]
+    assert result["refused"] is False
+    assert "2,250" in result["answer"]
+    assert result["citations"] == ["Travel_Policy.pdf"]
+    assert result["evidence"] == [{"source": "Travel_Policy.pdf", "page": 1, "quote": amount_quote}]
+
+
+def test_numeric_answer_requires_number_in_relevant_cited_evidence(monkeypatch):
+    quote = "In India the per diem is Rs.\n2,250 per day."
+    monkeypatch.setattr(rag, "retrieve", lambda _q, k: [_hit("Travel_Policy.pdf", quote, 1)])
+    client = FakeClient([{"fact_results": [{
+        "requested_fact": "daily per diem for travel within India",
+        "supported": True,
+        "answer": "The domestic per diem is Rs. 2,250 per day.",
+        "evidence": [{"source": "Travel_Policy.pdf", "page": 1, "quote": quote}],
+    }]}])
+
+    result = rag.DocAssistant(client).query("What is the daily per diem for travel within India?")
+
+    assert result["refused"] is False
+    assert "2,250" in result["answer"]
+    assert result["evidence"][0]["quote"] == quote
+    assert result["citations"] == ["Travel_Policy.pdf"]
+
+
+def test_numeric_question_says_unverified_when_expanded_evidence_has_no_amount(monkeypatch):
+    generic = _hit("Travel_Policy.pdf", "Per diem\nA daily allowance covers meals and incidental costs while travelling.")
+    calls = []
+    monkeypatch.setattr(rag, "retrieve", lambda _q, k: calls.append(k) or [generic])
+    client = FakeClient([{"fact_results": [{
+        "requested_fact": "daily per diem for travel",
+        "supported": True,
+        "answer": "A daily allowance covers meals and incidental costs while travelling.",
+        "evidence": [{"source": "Travel_Policy.pdf", "page": 1,
+                      "quote": "Per diem\nA daily allowance covers meals and incidental costs while travelling."}],
+    }]}])
+
+    result = rag.DocAssistant(client).query("What is the daily per diem for travel within India?")
+
+    assert calls == [6, 12]
+    assert result["refused"] is True
+    assert result["citations"] == []
+    assert "could not be verified" in result["answer"]
+
+
+def test_entitlement_rejects_unrelated_leave_deadline_and_extracts_supported_amount(monkeypatch):
+    leave = _hit("Leave_Policy.pdf", "Every permanent employee is entitled to 20 working days of paid annual leave in each calendar year.")
+    deadline = _hit("Leave_Policy.pdf", "Carried-forward days must be used by 31 March, after which they lapse.")
+    hits = [deadline, leave]
+    monkeypatch.setattr(rag, "retrieve", lambda _q, k: hits)
+    client = FakeClient([{"fact_results": [{"requested_fact": "annual leave entitlement", "supported": True,
+        "answer": "Annual leave must be used by 31 March.", "evidence": [{"source": "Leave_Policy.pdf", "page": 1,
+        "quote": "Carried-forward days must be used by 31 March, after which they lapse."}]}]}])
+    result = rag.DocAssistant(client).query("What is the annual leave entitlement?")
+    assert "20 working days" in result["answer"]
+    assert "31 March" not in result["answer"]
+    assert result["evidence"][0]["quote"] == leave[1].text
+
+
+def test_travel_claim_workflow_preserves_retrieved_amounts_and_distinct_rules(monkeypatch):
+    quote = ("Step 1: open the Expenses page and create a new claim. "
+             "Step 2: attach a scanned receipt for every item above Rs. 500. "
+             "Step 3: submit the claim to your reporting manager. "
+             "Step 4: Finance pays the approved claim within 10 working days. "
+             "Claims must be submitted within 21 days of the expense or return from the trip.")
+    hit = _hit("Expenses_Policy.pdf", quote, 2)
+    monkeypatch.setattr(rag, "retrieve", lambda _q, k: [hit])
+    client = FakeClient([])
+    result = rag.DocAssistant(client).query("How do I claim travel expenses?")
+    assert "Rs. 500" in result["answer"]
+    assert "10 working days" in result["answer"]
+    assert "21 days" in result["answer"]
+    assert result["citations"] == ["Expenses_Policy.pdf"]
+    assert result["evidence"] and client.messages == []
+
+
+def test_maternity_amount_is_recovered_from_retrieved_passage(monkeypatch):
+    quote = "Maternity leave is 26 weeks, as the Maternity Benefit Act provides."
+    hit = _hit("Leave_Policy.pdf", quote, 1)
+    calls = []
+    monkeypatch.setattr(rag, "retrieve", lambda q, k: calls.append(k) or [hit])
+    client = FakeClient([{"fact_results": []}])
+    result = rag.DocAssistant(client).query("How long is maternity leave under the leave policy?")
+    assert "26 weeks" in result["answer"]
+    assert result["citations"] == ["Leave_Policy.pdf"]
+    assert calls == [6, 12]
+
+
+def test_submission_deadline_cannot_be_satisfied_by_payment_timeframe(monkeypatch):
+    payment = _hit("Expenses_Policy.pdf", "Finance checks the approved claim and pays it within 10 working days.")
+    submission = _hit("Expenses_Policy.pdf", "Claims must be submitted within 21 days of the expense or trip return.")
+    hits = [payment, submission]
+    monkeypatch.setattr(rag, "retrieve", lambda _q, k: hits)
+    client = FakeClient([{"fact_results": [{"requested_fact": "claim submission deadline", "supported": True,
+        "answer": "The claim is paid within 10 working days.", "evidence": [{"source": "Expenses_Policy.pdf", "page": 1,
+        "quote": payment[1].text}]}]}])
+    result = rag.DocAssistant(client).query("Within how many days must an employee submit an expense claim?")
+    assert "21 days" in result["answer"]
+    assert "10 working days" not in result["answer"]
+
+
+def test_password_change_fact_is_retrieved_independently(monkeypatch):
+    wholesale = _hit("Customer_Credit_Policy.pdf", "Wholesale customers pay within 45 days of the invoice.")
+    password = _hit("IT_Security_Policy.pdf", "Passwords must be at least 12 characters and are changed every 90 days.")
+    calls = []
+    def retrieve(question, k):
+        calls.append(question)
+        return [wholesale] if "wholesale" in question.casefold() else [password]
+    monkeypatch.setattr(rag, "retrieve", retrieve)
+    client = FakeClient([{"fact_results": []}, {"fact_results": []}])
+    result = rag.DocAssistant(client).query(
+        "How many days do wholesale customers have to pay, and how often must employees change their passwords?")
+    assert len(calls) == 3  # the first fact needs expanded retrieval; the second is already in its top passage
+    assert "45 days" in result["answer"] and "90 days" in result["answer"]
+    assert result["citations"] == ["Customer_Credit_Policy.pdf", "IT_Security_Policy.pdf"]
+
+
+def test_three_clause_question_is_split_and_cited_per_fact(monkeypatch):
+    remote = _hit("Remote_Work_Policy.md", "Employees in office roles may work from home up to 3 days a week.")
+    gift = _hit("Code_of_Conduct.md", "Employees may accept gifts worth up to Rs. 2,000 from a customer or supplier.")
+    supplier = _hit("Supplier_FAQ.md", "Suppliers are paid within 30 days of the goods passing quality inspection.")
+    calls = []
+    def retrieve(question, k):
+        calls.append(question)
+        folded = question.casefold()
+        if "work-from-home" in folded: return [remote]
+        if "gift" in folded: return [gift]
+        return [supplier]
+    monkeypatch.setattr(rag, "retrieve", retrieve)
+    client = FakeClient([{"fact_results": []}, {"fact_results": []}, {"fact_results": []}])
+    result = rag.DocAssistant(client).query(
+        "For an office-role employee, what is the weekly work-from-home limit, what customer or supplier gift value may an employee accept, and how soon are suppliers paid after quality inspection?")
+    assert len(calls) == 5  # each numbered amount query gets bounded expanded retrieval
+    assert "3 days a week" in result["answer"]
+    assert "2,000" in result["answer"]
+    assert "30 days" in result["answer"]
+    assert result["citations"] == ["Remote_Work_Policy.md", "Code_of_Conduct.md", "Supplier_FAQ.md"]
+    assert len(result["evidence"]) == 3
