@@ -141,7 +141,58 @@ def test_report_validation_diagnostic_is_preserved(tmp_path):
     assert "last model validation diagnostic" in result["report"]
     assert "words" in result["report"] or "citation" in result["report"]
 
+def test_final_citation_validation_retries_report_without_repeating_research(tmp_path,monkeypatch):
+    search,wiki=fake_outputs(); counts={"search":0,"wiki":0}
+    def counted_search(q): counts["search"]+=1; return search(q)
+    def counted_wiki(q): counts["wiki"]+=1; return wiki(q)
+    llm=FakeLLM([
+        AIMessage(content="",tool_calls=[tool_call("serpapi_search","s","q"),tool_call("wikipedia","w","q")]),
+        AIMessage(content="Research complete."),
+    ],long_report())
+    real_validate=agent.validate_trace; validation_calls={"n":0}
+    def fail_once(result):
+        validation_calls["n"]+=1
+        if validation_calls["n"]==1:
+            raise ValueError("final citation did not match the tool URL")
+        return real_validate(result)
+    monkeypatch.setattr(agent,"validate_trace",fail_once)
+
+    result=agent.ResearchAgent(llm=llm,search_fn=counted_search,wikipedia_fn=counted_wiki,
+        db_path=tmp_path/"final-recovery.db").run("Research vector databases","S")
+
+    assert validation_calls["n"]==2
+    assert len(llm.prompts)==2
+    assert "same tool outputs and allowed URLs" in llm.prompts[1]
+    assert counts=={"search":1,"wiki":1}
+    assert [item["tool"] for item in result["trace"]]==["serpapi_search","wikipedia"]
+    real_validate(result)
+
+def test_failed_final_citation_recovery_preserves_diagnostic_and_tool_evidence(tmp_path,monkeypatch):
+    search,wiki=fake_outputs(); counts={"search":0,"wiki":0}
+    def counted_search(q): counts["search"]+=1; return search(q)
+    def counted_wiki(q): counts["wiki"]+=1; return wiki(q)
+    llm=FakeLLM([
+        AIMessage(content="",tool_calls=[tool_call("serpapi_search","s","q"),tool_call("wikipedia","w","q")]),
+        AIMessage(content="Research complete."),
+    ],long_report())
+    monkeypatch.setattr(agent,"validate_trace",lambda _result: (_ for _ in ()).throw(
+        ValueError("Report citations must use only URLs returned by research tools.")))
+    db=tmp_path/"failed-final-recovery.db"
+
+    result=agent.ResearchAgent(llm=llm,search_fn=counted_search,wikipedia_fn=counted_wiki,
+        db_path=db).run("Research vector databases","S")
+
+    assert result["report"].startswith("INCOMPLETE:")
+    assert "Report citations must use only URLs returned by research tools" in result["report"]
+    assert counts=={"search":1,"wiki":1}
+    assert [item["tool"] for item in result["trace"]]==["serpapi_search","wikipedia"]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0]==2
+        saved=conn.execute("SELECT report FROM runs").fetchone()[0]
+    assert saved==result["report"]
+
 def test_wikipedia_json_parse_failure_retries_once_and_recovers(monkeypatch):
+    monkeypatch.setattr(agent.time, "sleep", lambda _delay: None)
     module=types.ModuleType("wikipedia")
     module.exceptions=types.SimpleNamespace(PageError=type("PageError",(Exception,),{}),DisambiguationError=type("DisambiguationError",(Exception,),{}))
     calls={"n":0}
@@ -156,12 +207,82 @@ def test_wikipedia_json_parse_failure_retries_once_and_recovers(monkeypatch):
     assert calls["n"]==2
 
 def test_wikipedia_persistent_json_parse_failure_is_safe(monkeypatch):
+    monkeypatch.setattr(agent.time, "sleep", lambda _delay: None)
     module=types.ModuleType("wikipedia")
     module.exceptions=types.SimpleNamespace(PageError=type("PageError",(Exception,),{}),DisambiguationError=type("DisambiguationError",(Exception,),{}))
-    module.page=lambda *a,**k: (_ for _ in ()).throw(json.JSONDecodeError("bad response","",0))
+    calls={"n":0}
+    def malformed(*_args,**_kwargs):
+        calls["n"]+=1
+        raise json.JSONDecodeError("bad response","",0)
+    module.page=malformed
     monkeypatch.setitem(sys.modules,"wikipedia",module)
     with pytest.raises(agent.ToolFailure,match=r"Wikipedia lookup failed \(JSONDecodeError\)"):
         agent.wikipedia("Vector database")
+    assert calls["n"] == 3
+
+
+@pytest.mark.parametrize("page", [
+    None,
+    types.SimpleNamespace(title="", summary="", url=""),
+    types.SimpleNamespace(title="Topic", summary="A real summary.", url="https://unapproved.example.org/wiki/Topic"),
+])
+def test_wikipedia_empty_or_unexpected_page_is_rejected_safely(monkeypatch, page):
+    module=types.ModuleType("wikipedia")
+    module.exceptions=types.SimpleNamespace(PageError=type("PageError",(Exception,),{}),DisambiguationError=type("DisambiguationError",(Exception,),{}))
+    module.page=lambda *a,**k:page
+    monkeypatch.setitem(sys.modules,"wikipedia",module)
+    with pytest.raises(agent.ToolFailure,match="Wikipedia returned"):
+        agent.wikipedia("Vector database")
+
+
+def test_wikipedia_search_json_failure_uses_bounded_retry(monkeypatch):
+    monkeypatch.setattr(agent.time, "sleep", lambda _delay: None)
+    module=types.ModuleType("wikipedia")
+    module.exceptions=types.SimpleNamespace(PageError=type("PageError",(Exception,),{}),DisambiguationError=type("DisambiguationError",(Exception,),{}))
+    calls={"page":0,"search":0}
+    def page(*_args,**_kwargs):
+        calls["page"]+=1
+        raise module.exceptions.PageError("no page")
+    def search(*_args,**_kwargs):
+        calls["search"]+=1
+        if calls["search"]==1: raise json.JSONDecodeError("empty response","",0)
+        return ["Vector database"]
+    module.page=page; module.search=search
+    module.WikipediaPage=types.SimpleNamespace
+    # Use the normal page method for the selected title after the disambiguation path.
+    def selected_page(title,**_kwargs):
+        if title=="Vector database":
+            return types.SimpleNamespace(title=title,summary="A real summary.",url=WIKI_URL)
+        raise AssertionError("unexpected title")
+    # First query has no page; selected title page is loaded by the fallback.
+    module.page=lambda title=None,**kwargs: (
+        (_ for _ in ()).throw(module.exceptions.PageError("no page"))
+        if kwargs.get("auto_suggest") else selected_page(title,**kwargs))
+    monkeypatch.setitem(sys.modules,"wikipedia",module)
+    result=agent.wikipedia("Vector database")
+    assert result["url"]==WIKI_URL
+    assert calls["search"]==2
+
+
+def test_successful_serpapi_call_is_not_repeated_when_wikipedia_fails(tmp_path):
+    requests=[
+        AIMessage(content="",tool_calls=[tool_call("serpapi_search","s1","vector databases"),tool_call("wikipedia","w1","Vector database")]),
+        AIMessage(content="",tool_calls=[tool_call("serpapi_search","s2","vector database examples"),tool_call("wikipedia","w2","Vector database")]),
+        AIMessage(content=""),
+        AIMessage(content=""),
+    ]
+    search,wiki=fake_outputs(); counts={"search":0,"wiki":0}
+    def counted_search(q): counts["search"]+=1; return search(q)
+    def flaky_wiki(q):
+        counts["wiki"]+=1
+        if counts["wiki"]==1: raise agent.ToolFailure("temporary malformed response")
+        return wiki(q)
+    llm=FakeLLM(requests,long_report())
+    result=agent.ResearchAgent(llm=llm,search_fn=counted_search,wikipedia_fn=flaky_wiki,
+        db_path=tmp_path/"no-repeat-search.db").run("Research vector databases","S")
+    assert counts=={"search":1,"wiki":2}
+    assert [item["tool"] for item in result["trace"]]==["serpapi_search","wikipedia","wikipedia"]
+    assert len(result["trace"])<=agent.MAX_TOOL_CALLS
 
 def test_serpapi_missing_key_is_safe(monkeypatch):
     monkeypatch.delenv("SERPAPI_API_KEY",raising=False)
@@ -305,5 +426,16 @@ def test_valid_parenthesized_citations_produce_validated_trace():
         "report":report,"sources":[SEARCH_URL,wiki],"trace":[
             {"step":1,"tool":"serpapi_search","input":"python","output":{"results":[{"link":SEARCH_URL}]}},
             {"step":2,"tool":"wikipedia","input":"Python","output":{"url":wiki}},
+        ]}
+    agent.validate_trace(result)
+
+def test_returned_url_terminal_punctuation_is_compared_consistently():
+    returned_url=SEARCH_URL+"."
+    report=long_report()
+    sources=[returned_url,WIKI_URL]
+    result={"run_id":"r","task":"Describe vector databases.","student_number":"S",
+        "report":report+f"\n\nSources:\n{returned_url}\n{WIKI_URL}","sources":sources,"trace":[
+            {"step":1,"tool":"serpapi_search","input":"vector databases","output":{"results":[{"link":returned_url}]}},
+            {"step":2,"tool":"wikipedia","input":"Vector database","output":{"url":WIKI_URL}},
         ]}
     agent.validate_trace(result)
