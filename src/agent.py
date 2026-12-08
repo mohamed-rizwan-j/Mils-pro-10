@@ -111,9 +111,9 @@ def wikipedia(query: str) -> dict[str, str]:
     try:
         import wikipedia as wiki
         try:
-            page = _wikipedia_page_with_parse_retry(wiki, query, auto_suggest=True, redirect=True)
+            page = _load_wikipedia_page(wiki, query, auto_suggest=True, redirect=True)
         except (wiki.exceptions.PageError, wiki.exceptions.DisambiguationError):
-            titles = wiki.search(query, results=5)
+            titles = _wikipedia_call_with_parse_retry(lambda: wiki.search(query, results=5))
             query_words = {w.casefold().rstrip("s") for w in re.findall(r"[A-Za-z0-9]+", query)}
             scored = []
             for rank, title in enumerate(titles):
@@ -124,27 +124,59 @@ def wikipedia(query: str) -> dict[str, str]:
             if not scored:
                 raise ToolFailure("Wikipedia search found no relevant page.")
             title = max(scored)[2]
-            page = _wikipedia_page_with_parse_retry(wiki, title, auto_suggest=False, redirect=True)
+            page = _load_wikipedia_page(wiki, title, auto_suggest=False, redirect=True)
+        page_title = getattr(page, "title", None)
+        page_summary = getattr(page, "summary", None)
+        page_url = getattr(page, "url", None)
     except Exception as exc:
         if isinstance(exc, ToolFailure):
             raise
         name = type(exc).__name__
         # Messages from the Wikipedia library may include full remote response data.
         raise ToolFailure(f"Wikipedia lookup failed ({name}).") from None
-    if not _valid_http_url(page.url):
-        raise ToolFailure("Wikipedia returned a page without a valid HTTP URL.")
-    return {"title": page.title, "summary": page.summary[:5000], "url": page.url}
+    if (not isinstance(page_title, str) or not page_title.strip()
+            or not isinstance(page_summary, str) or not page_summary.strip()):
+        raise ToolFailure("Wikipedia returned an empty or malformed page response.")
+    if not _valid_wikipedia_url(page_url):
+        raise ToolFailure("Wikipedia returned a page outside its approved HTTPS domain.")
+    return {"title": page_title.strip(), "summary": page_summary[:5000], "url": page_url}
+
+
+def _load_wikipedia_page(wiki: Any, query: str, **kwargs):
+    """Include lazy title, summary, and URL properties inside JSON retry handling."""
+    def load_page():
+        page = wiki.page(query, **kwargs)
+        if page is None:
+            raise ToolFailure("Wikipedia returned an empty or malformed page response.")
+        # The wikipedia package may defer its JSON request until summary/url access.
+        try:
+            title, summary, url = page.title, page.summary, page.url
+        except AttributeError:
+            raise ToolFailure("Wikipedia returned an empty or malformed page response.") from None
+        if not isinstance(title, str) or not title.strip() or not isinstance(summary, str) or not summary.strip():
+            raise ToolFailure("Wikipedia returned an empty or malformed page response.")
+        if not _valid_wikipedia_url(url):
+            raise ToolFailure("Wikipedia returned a page outside its approved HTTPS domain.")
+        return page
+    return _wikipedia_call_with_parse_retry(load_page)
+
+
+def _wikipedia_call_with_parse_retry(operation: Callable[[], Any]):
+    """Retry transient malformed/empty JSON responses a bounded two times."""
+    delays = (0.2, 0.5)
+    for attempt in range(len(delays) + 1):
+        try:
+            return operation()
+        except json.JSONDecodeError:
+            if attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+    raise AssertionError("unreachable")
 
 
 def _wikipedia_page_with_parse_retry(wiki: Any, query: str, **kwargs):
-    """Retry only a transient malformed JSON response once, without another tool call."""
-    for attempt in range(2):
-        try:
-            return wiki.page(query, **kwargs)
-        except json.JSONDecodeError:
-            if attempt:
-                raise
-    raise AssertionError("unreachable")
+    """Compatibility wrapper for bounded Wikipedia page parsing retries."""
+    return _load_wikipedia_page(wiki, query, **kwargs)
 
 
 def _valid_http_url(url: Any) -> bool:
@@ -152,6 +184,15 @@ def _valid_http_url(url: Any) -> bool:
         return False
     parsed = urlparse(url)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _valid_wikipedia_url(url: Any) -> bool:
+    if not isinstance(url, str):
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").casefold()
+    return (parsed.scheme == "https" and bool(host)
+            and (host == "wikipedia.org" or host.endswith(".wikipedia.org")))
 
 
 def _run_observed_tool(name: str, query: str, operation: Callable[[], Any]) -> Any:
@@ -255,6 +296,19 @@ def _extract_urls(text: str) -> list[str]:
     return found
 
 
+def _canonical_source_url(url: str) -> str | None:
+    """Apply the citation parser's punctuation handling to tool-returned URLs too."""
+    if not _valid_http_url(url):
+        return None
+    extracted = _extract_urls(url)
+    return extracted[0] if extracted else None
+
+
+def _canonical_source_set(urls: list[str]) -> set[str]:
+    return {normalized for url in urls
+            if (normalized := _canonical_source_url(url)) is not None}
+
+
 def _rag_author_report(outputs: list[Any], sources: list[str]) -> str | None:
     """Build a cited RAG authorship answer only when actual search output supports it."""
     results = [item for output in outputs if isinstance(output, dict)
@@ -301,17 +355,17 @@ def _rag_author_report(outputs: list[Any], sources: list[str]) -> str | None:
 
 def _report_has_supported_sentences(report: str, sources: list[str]) -> bool:
     body = re.split(r"(?im)^\s*Sources:\s*$", report, maxsplit=1)[0]
-    allowed = set(sources)
+    allowed = _canonical_source_set(sources)
     if body.lstrip().startswith("SOURCE NOTES:"):
         notes = [line.strip() for line in body.splitlines()[1:] if line.strip()]
         return bool(notes) and all(
-            bool(set(_extract_urls(line)) & allowed)
+            bool(_canonical_source_set(_extract_urls(line)) & allowed)
             for line in notes
         )
     sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", body)
     factual = [s.strip() for s in sentences if s.strip() and not s.strip().startswith("#")]
     return bool(factual) and all(
-        set(_extract_urls(sentence)) & allowed
+        _canonical_source_set(_extract_urls(sentence)) & allowed
         for sentence in factual
     )
 
@@ -333,8 +387,8 @@ def validate_trace(result: dict[str, Any]) -> None:
         raise ValueError("Trace is missing a required research tool.")
     if len(result["sources"]) < 2 or not all(_valid_http_url(x) for x in result["sources"]):
         raise ValueError("Trace requires at least two valid HTTP/HTTPS sources.")
-    source_set = set(result["sources"])
-    cited = set(_extract_urls(result["report"]))
+    source_set = _canonical_source_set(result["sources"])
+    cited = _canonical_source_set(_extract_urls(result["report"]))
     if not cited or not cited.issubset(source_set):
         raise ValueError("Report citations must use only URLs returned by research tools.")
     if not _report_has_supported_sentences(result["report"], result["sources"]):
@@ -346,7 +400,7 @@ def validate_trace(result: dict[str, Any]) -> None:
     section = re.split(r"(?im)^\s*Sources:\s*$", result["report"], maxsplit=1)
     if len(section) != 2:
         raise ValueError("Report must contain a final Sources section.")
-    listed = set(_extract_urls(section[1]))
+    listed = _canonical_source_set(_extract_urls(section[1]))
     if not source_set.issubset(listed):
         raise ValueError("The Sources section must list every tool-returned source URL.")
     for step, item in enumerate(result["trace"], start=1):
@@ -515,6 +569,12 @@ class ResearchAgent:
                     messages.append(ToolMessage(content="MAX_TOOL_CALLS=6 reached; tool was not executed.", tool_call_id=call_id))
                     continue
                 query = str(args.get("query", task)).strip() or task
+                if name in successes:
+                    messages.append(ToolMessage(
+                        content=f"{name} already succeeded; use its recorded output instead of repeating the research call.",
+                        tool_call_id=call_id,
+                    ))
+                    continue
                 if name == "serpapi_search" and searches >= MAX_SEARCHES:
                     messages.append(ToolMessage(
                         content="MAX_SEARCHES=2 reached. This requested search was not executed.",
@@ -586,9 +646,30 @@ class ResearchAgent:
             "sources": sources,
             "trace": [{k: x[k] for k in ("step", "tool", "input", "output")} for x in calls],
         }
-        self._save_run(run_id, task, student_number, started, report, calls)
         if report_complete and not missing and len(sources) >= 2:
-            validate_trace(result)
+            try:
+                validate_trace(result)
+            except ValueError as first_error:
+                first_diagnostic = str(first_error)[:240]
+                try:
+                    report = self._write_report(
+                        task, outputs, sources, errors, missing,
+                        validation_feedback=first_diagnostic,
+                    )
+                    result["report"] = report
+                    validate_trace(result)
+                except Exception as recovery_error:
+                    recovery_diagnostic = (
+                        f"{type(recovery_error).__name__}: {str(recovery_error)[:160]}"
+                        if isinstance(recovery_error, ValueError)
+                        else type(recovery_error).__name__
+                    )
+                    result["report"] = self._incomplete_report(
+                        f"final report validation failed ({first_diagnostic}); "
+                        f"bounded recovery failed ({recovery_diagnostic})",
+                        sources,
+                    )
+        self._save_run(run_id, task, student_number, started, result["report"], calls)
         return result
 
     @staticmethod
@@ -605,7 +686,8 @@ class ResearchAgent:
         return " ".join(lines) + "\n\nSources:\n" + "\n".join(sources)
 
     def _write_report(self, task: str, outputs: list[Any], sources: list[str],
-                      errors: list[str], missing: list[str]) -> str:
+                      errors: list[str], missing: list[str], *,
+                      validation_feedback: str | None = None) -> str:
         if missing or len(sources) < 2:
             problem = "; ".join(errors) if errors else "the required tools did not return two usable source URLs"
             return (
@@ -631,6 +713,12 @@ class ResearchAgent:
             f"TASK: {task}\nALLOWED URLS:\n{source_note}\nTOOL OUTPUTS:\n"
             f"{json.dumps(outputs, ensure_ascii=False, default=str)}\nTOOL ERRORS: {errors}\nMISSING REQUIRED TOOLS: {missing}"
         )
+        if validation_feedback:
+            prompt += (
+                "\nA final report validator rejected the previous assembled report with this diagnostic: "
+                f"{validation_feedback}. Rewrite using only the same tool outputs and allowed URLs above. "
+                "Do not call or request any research tools during this report recovery."
+            )
         text = ""
         validation_error = "No report draft was returned."
         for attempt in range(3):
@@ -651,8 +739,8 @@ class ResearchAgent:
                     raise RuntimeError(f"Report generation failed ({type(exc).__name__}).") from None
                 validation_error = f"timeout: {type(exc).__name__}"
                 continue
-            cited = set(_extract_urls(text))
-            if not cited.issubset(set(sources)):
+            cited = _canonical_source_set(_extract_urls(text))
+            if not cited.issubset(_canonical_source_set(sources)):
                 validation_error = "draft cited a URL outside the tool-returned source list"
             elif len(text.split()) < 100:
                 validation_error = f"draft contained {len(text.split())} words; at least 100 are required"

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import calendar
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -86,8 +87,9 @@ def _sql_question_guidance(question: str) -> str:
 
 def _calendar_year_filter(question: str) -> tuple[int, str, str] | None:
     """Resolve a requested calendar year to a date column in the live schema."""
-    if re.search(r"\b(?:quarter|q[1-4]|january|february|march|april|may|june|july|august|september|october|november|december)\b",
-                 question, re.IGNORECASE):
+    if (_calendar_month_filter(question) is not None
+            or re.search(r"\b(?:quarter|q[1-4]|january|february|march|april|may|june|july|august|september|october|november|december)\b",
+                         question, re.IGNORECASE)):
         return None
     match = re.search(r"\b(19|20)\d{2}\b", question)
     if not match:
@@ -111,6 +113,66 @@ def _calendar_year_filter(question: str) -> tuple[int, str, str] | None:
     return None
 
 
+def _calendar_month_filter(question: str) -> tuple[int, int, str, str] | None:
+    """Resolve one explicitly requested month/year using the live schema date column."""
+    months = {name.casefold(): number for number, name in enumerate(calendar.month_name) if name}
+    months.update({name.casefold(): number for number, name in enumerate(calendar.month_abbr) if name})
+    names = "|".join(sorted(months, key=len, reverse=True))
+    # Month ranges such as January to March 2025 are not a single-month request.
+    if re.search(rf"\b(?:{names})\b\s*(?:to|through|until|[-–—]|and)\s*\b(?:{names})\b",
+                 question, re.IGNORECASE):
+        return None
+    match = re.search(rf"\b({names})\b\s+(19|20)\d{{2}}\b", question, re.IGNORECASE)
+    if match:
+        month_name = match.group(1).casefold()
+        year_match = re.search(r"\b(19|20)\d{2}\b", match.group(0))
+        year, month = int(year_match.group(0)), months[month_name]
+    else:
+        match = re.search(r"\b((?:19|20)\d{2})[-/](0?[1-9]|1[0-2])\b", question)
+        if not match:
+            return None
+        year, month = int(match.group(1)), int(match.group(2))
+    _table, column = _schema_date_column(question)
+    if not column:
+        return None
+    return year, month, _table, column
+
+
+def _schema_date_column(question: str) -> tuple[str | None, str | None]:
+    insp = inspect(engine)
+    tables = insp.get_table_names()
+    preferred = []
+    if (re.search(r"\borders?\b|\brevenue\b|\bsales\b", question, re.IGNORECASE)
+            and "orders" in tables):
+        preferred.append("orders")
+    preferred.extend(table for table in tables if table not in preferred)
+    for table in preferred:
+        date_columns = [column for column in insp.get_columns(table)
+                        if "date" in column["name"].casefold()
+                        or "DATE" in str(column["type"]).upper()
+                        or "TIME" in str(column["type"]).upper()]
+        if date_columns:
+            column = next((item for item in date_columns if "order" in item["name"].casefold()), date_columns[0])
+            return table, column["name"]
+    return None, None
+
+
+def _validate_calendar_month_filter(question: str, sql: str) -> None:
+    target = _calendar_month_filter(question)
+    if target is None:
+        return
+    year, month, _table, column = target
+    start = f"{year:04d}-{month:02d}-01"
+    end_year, end_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    end = f"{end_year:04d}-{end_month:02d}-01"
+    col = re.escape(column.casefold())
+    lowered = sql.casefold()
+    if not re.search(rf"(?:\b\w+\s*\.\s*)?\b{col}\b\s*>=\s*'{start}'", lowered):
+        raise ValueError(f"Requested-month filter must start at {start} on {column}.")
+    if not re.search(rf"(?:\b\w+\s*\.\s*)?\b{col}\b\s*<\s*'{end}'", lowered):
+        raise ValueError(f"Requested-month filter must end before {end} on {column}.")
+
+
 def _validate_calendar_year_filter(question: str, sql: str) -> None:
     target = _calendar_year_filter(question)
     if target is None:
@@ -130,7 +192,10 @@ def _validate_assignment_sql(question: str, sql: str) -> None:
     """Reject known semantic mismatches for the Midstone 5 evaluation questions."""
     normalized = question.casefold()
     lowered_sql = sql.casefold()
+    _validate_calendar_month_filter(question, sql)
     _validate_calendar_year_filter(question, sql)
+    _validate_status_semantics(question, sql)
+    _validate_entity_display_selection(question, sql)
     if "different customers" in normalized and "at least one order" in normalized:
         if re.search(r"\bstatus\b", lowered_sql):
             raise ValueError("This customer-order question does not request a status filter.")
@@ -184,6 +249,80 @@ def _validate_assignment_sql(question: str, sql: str) -> None:
             raise ValueError("End the Q1 2025 range before 2025-04-01.")
 
 
+def _validate_status_semantics(question: str, sql: str) -> None:
+    """Keep explicit order statuses distinct from the broader non-cancelled set."""
+    normalized = question.casefold()
+    status_predicate = re.compile(
+        r"(?:\b\w+\s*\.\s*)?\bstatus\b\s*"
+        r"(?P<op>not\s+in|in|=|<>|!=)\s*"
+        r"(?P<rhs>'[^']*'|\"[^\"]*\"|\([^)]*\))",
+        re.IGNORECASE,
+    )
+    predicates = []
+    for match in status_predicate.finditer(sql):
+        values = {value.casefold() for value in re.findall(r"['\"]([^'\"]+)['\"]", match.group("rhs"))}
+        predicates.append((match.group("op").casefold().strip(), values))
+
+    asks_delivered_orders = (
+        re.search(r"\bdelivered\b", normalized)
+        and re.search(r"\border(?:s)?\b", normalized)
+        and not re.search(r"\b(?:and|or|plus|including)\s+shipped\b", normalized)
+        and not re.search(r"\bnon[- ]?cancelled\b|\bnon[- ]?canceled\b", normalized)
+    )
+    if asks_delivered_orders:
+        exact_delivered = any(
+            (op == "=" and values == {"delivered"})
+            or (op.startswith("in") and values == {"delivered"})
+            for op, values in predicates
+        )
+        if not exact_delivered:
+            raise ValueError(
+                "An explicit delivered-order request must filter to delivered status only; "
+                "do not include shipped orders."
+            )
+        if any(op in {"=", "in"} and "shipped" in values for op, values in predicates):
+            raise ValueError(
+                "An explicit delivered-order request must not include shipped status."
+            )
+
+    asks_non_cancelled = bool(re.search(
+        r"\bnon[- ]?cancelled\b|\bnon[- ]?canceled\b|"
+        r"\bnot\s+(?:be\s+)?cancelled\b|\bnot\s+(?:be\s+)?canceled\b|"
+        r"\bexcluding\s+(?:the\s+)?cancelled\b|\bexcluding\s+(?:the\s+)?canceled\b|"
+        r"\bexclude\s+(?:the\s+)?cancelled\b|\bexclude\s+(?:the\s+)?canceled\b",
+        normalized,
+    ))
+    if asks_non_cancelled:
+        equality_values = [next(iter(values)) for op, values in predicates
+                           if op == "=" and len(values) == 1]
+        if len(set(equality_values)) > 1:
+            raise ValueError(
+                "Contradictory order status equality conditions cannot both be true."
+            )
+        if any(op == "=" and "cancelled" in values or op == "=" and "canceled" in values
+               for op, values in predicates):
+            raise ValueError("A non-cancelled request must exclude cancelled status.")
+        if any(op == "=" or op.startswith("in") for op, _values in predicates):
+            raise ValueError(
+                "A non-cancelled request must include every non-cancelled status, "
+                "not restrict the query to a status subset."
+            )
+        excludes_cancelled = any(
+            ((op in {"<>", "!="} and values in ({"cancelled"}, {"canceled"}))
+             or (op.startswith("not in") and values and values <= {"cancelled", "canceled"}))
+            for op, values in predicates
+        )
+        excludes_cancelled = excludes_cancelled or bool(re.search(
+            r"\bnot\s+(?:\w+\s*\.\s*)?status\s*=\s*['\"](?:cancelled|canceled)['\"]",
+            sql, re.IGNORECASE,
+        ))
+        if not excludes_cancelled:
+            raise ValueError(
+                "A non-cancelled request must exclude cancelled status, "
+                "for example with status <> 'cancelled'."
+            )
+
+
 def schema_text() -> str:
     insp = inspect(engine)
     return "\n".join(f"{t}({', '.join(c['name'] + ' ' + str(c['type']) for c in insp.get_columns(t))})"
@@ -215,6 +354,34 @@ def _entity_display_guidance() -> str:
                 relation_text = f"; foreign keys {', '.join(relations)}" if relations else ""
                 lines.append(f"- {table}: display {display}; key {', '.join(primary_keys)}{relation_text}")
     return "\n".join(lines) or "- No readable display columns were discovered; use only columns present in the schema."
+
+
+def _validate_entity_display_selection(question: str, sql: str) -> None:
+    """For named-entity rankings, require a schema-backed display field first."""
+    if not re.search(r"\b(which|who)\b", question, re.IGNORECASE) or not re.search(
+            r"\b(highest|lowest|most|least|largest|smallest|greatest|top|best|worst)\b",
+            question, re.IGNORECASE):
+        return
+    insp = inspect(engine)
+    normalized = question.casefold()
+    for table in sorted(insp.get_table_names()):
+        singular = table.casefold().rstrip("s")
+        if not re.search(rf"\b{re.escape(singular)}s?\b", normalized):
+            continue
+        columns = {column["name"].casefold(): column["name"] for column in insp.get_columns(table)}
+        display = columns.get("category") if "category" in normalized and "category" in columns else None
+        if display is None:
+            display = next((columns[key] for key in ("name", "display_name", "title", "label") if key in columns), None)
+        if display is None:
+            display = next((name for folded, name in columns.items() if folded.endswith("_name")), None)
+        if display is None:
+            continue
+        projection = re.search(r"\bselect\s+(.*?)\s+from\b", sql, re.IGNORECASE | re.DOTALL)
+        first = projection.group(1).split(",", 1)[0] if projection else ""
+        if not re.search(rf"(?:\b\w+\s*\.\s*)?\b{re.escape(display)}\b", first, re.IGNORECASE):
+            raise ValueError(
+                f"Ranked {singular} results must select readable schema field {table}.{display} first."
+            )
 
 
 def parse_json(reply: str) -> dict:
@@ -398,8 +565,19 @@ class SqlAssistant:
         guidance = _sql_question_guidance(question)
         if guidance:
             system += "\n\nQuestion-specific interpretation:\n" + guidance
-        year_filter = _calendar_year_filter(question)
-        if year_filter:
+        month_filter = _calendar_month_filter(question)
+        year_filter = _calendar_year_filter(question) if month_filter is None else None
+        if month_filter:
+            year, month, table, column = month_filter
+            start = f"{year:04d}-{month:02d}-01"
+            end_year, end_month = (year + 1, 1) if month == 12 else (year, month + 1)
+            end = f"{end_year:04d}-{end_month:02d}-01"
+            system += (
+                f"\n\nExact-month filter from actual schema metadata: the question asks for month "
+                f"{month:02d}/{year} on {table}.{column}. Use {table}.{column} >= '{start}' AND "
+                f"{table}.{column} < '{end}'. Do not widen this to the calendar year."
+            )
+        elif year_filter:
             year, table, column = year_filter
             system += (
                 f"\n\nCalendar-year filter from actual schema metadata: for {year} on "
